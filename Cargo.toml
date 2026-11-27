@@ -1,0 +1,27 @@
+[package]
+name = "moonraker_progress"
+version = "0.1.0"
+edition = "2024"
+description = "Windows 11 tray icon and live progress notification for Klipper/Moonraker 3D printers"
+license = "MIT"
+repository = "https://github.com/0ndrec/moonraker-progress"
+keywords = ["klipper", "moonraker", "3d-printing", "windows", "tray"]
+publish = false
+
+[dependencies]
+chrono = "0.4.45"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+tray-icon = "0.27.0"
+ureq = { version = "3.5.2", default-features = false }
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Foundation_Collections"] }
+windows-sys = { version = "0.61.2", features = ["Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Foundation", "Win32_System_Threading"] }
+winreg = "0.56.0"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

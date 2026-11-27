@@ -1,0 +1,26 @@
+{
+    "result": {
+        "eventtime": 2961.33646,
+        "status": {
+            "print_stats": {
+                "filename": "DD_Radiator_Fixture_PETG_4h46m.gcode",
+                "total_duration": 2833.332396,
+                "print_duration": 2621.664629,
+                "filament_used": 1660.780419999987,
+                "state": "printing",
+                "message": "",
+                "info": {
+                    "total_layer": null,
+                    "current_layer": null
+                }
+            },
+            "virtual_sdcard": {
+                "file_path": "/home/user/printer_data/gcodes/DD_Radiator_Fixture_PETG_4h46m.gcode",
+                "progress": 0.14108955990532066,
+                "is_active": true,
+                "file_position": 1721400,
+                "file_size": 12200761
+            }
+        }
+    }
+}

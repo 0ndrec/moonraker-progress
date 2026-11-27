@@ -1,0 +1,15 @@
+{
+    "result": {
+        "size": 12200761,
+        "slicer": "OrcaSlicer",
+        "slicer_version": "2.5.1",
+        "gcode_start_byte": 14436,
+        "gcode_end_byte": 12174923,
+        "layer_count": 270,
+        "object_height": 54.0,
+        "estimated_time": 17153,
+        "filament_total": 10981.74,
+        "printer_model": "Creality Ender-3 V2",
+        "filename": "DD_Radiator_Fixture_PETG_4h46m.gcode"
+    }
+}
