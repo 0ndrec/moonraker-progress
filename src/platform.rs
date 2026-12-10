@@ -4,8 +4,8 @@ use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
 use windows_sys::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, GetMessageW, MB_ICONERROR, MSG, MessageBoxW, PostThreadMessageW, SW_SHOWNORMAL,
-    TranslateMessage, WM_APP,
+    DispatchMessageW, GetMessageW, IDYES, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_SETFOREGROUND,
+    MB_YESNO, MSG, MessageBoxW, PostThreadMessageW, SW_SHOWNORMAL, TranslateMessage, WM_APP,
 };
 
 const APP_NAME: &str = "MoonrakerProgress";
@@ -28,6 +28,17 @@ pub fn fatal(msg: &str) -> ! {
     let (t, m) = (wide("Moonraker Progress"), wide(msg));
     unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_ICONERROR) };
     std::process::exit(1);
+}
+
+/// A Yes/No question. Blocks until answered (the message box runs its own message loop).
+pub fn ask(msg: &str) -> bool {
+    let (t, m) = (wide("Moonraker Progress"), wide(msg));
+    unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND) == IDYES }
+}
+
+pub fn info(msg: &str) {
+    let (t, m) = (wide("Moonraker Progress"), wide(msg));
+    unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_ICONINFORMATION | MB_SETFOREGROUND) };
 }
 
 /// Opens a URL or file with its default handler (browser, text editor).

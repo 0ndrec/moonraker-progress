@@ -4,15 +4,28 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-pub const DEFAULT_CONFIG: &str = r#"# How often to poll the printers, seconds
+/// Settings and comments at the top of a new config file.
+pub const CONFIG_HEADER: &str = r#"# How often to poll the printers, seconds
 poll_seconds = 2
 
 # Show a notification with a live progress bar while printing
 progress_notification = true
 
+# When to alert. 0 turns a rule off.
+[alerts]
+reminder_minutes = 15       # repeat "waiting for operator" (finished, failed, paused, fault)
+pause_warning_minutes = 5   # warn before Klipper's idle timeout turns heaters off during a pause
+stall_minutes = 10          # printing, but no progress through the file
+heater_minutes = 10         # heaters still on after the print ended
+snapshots = true            # attach a webcam snapshot to alerts
+
 # One tray icon per printer.
 # "name" is optional: the printer model from the G-code or the address is used instead.
-[[printer]]
+# Use "Find printers on network" in the tray menu to add more.
+"#;
+
+/// A placeholder printer, used when nothing was found on the network.
+const PLACEHOLDER_PRINTER: &str = r#"[[printer]]
 name = "My printer"
 url = "http://192.168.1.100"
 
@@ -21,7 +34,45 @@ url = "http://192.168.1.100"
 # url = "http://voron.local"
 "#;
 
-#[derive(Debug, Deserialize)]
+pub fn default_config() -> String {
+    format!("{CONFIG_HEADER}{PLACEHOLDER_PRINTER}")
+}
+
+/// A new config file listing `printers` as `(name, url)`, or the placeholder if none.
+pub fn new_config(printers: &[(String, String)]) -> String {
+    if printers.is_empty() {
+        return default_config();
+    }
+    let mut text = CONFIG_HEADER.to_string();
+    for (name, url) in printers {
+        text.push_str(&printer_block(name, url));
+    }
+    text
+}
+
+fn toml_string(s: &str) -> String {
+    toml::Value::String(s.to_string()).to_string()
+}
+
+/// A `[[printer]]` table, preceded by a blank line.
+pub fn printer_block(name: &str, url: &str) -> String {
+    format!("\n[[printer]]\nname = {}\nurl = {}\n", toml_string(name), toml_string(url))
+}
+
+/// Appends a printer to the config file, keeping everything already in it (comments included).
+/// The result is validated before it is written.
+pub fn append_printer(path: &Path, name: &str, url: &str) -> Result<Config, String> {
+    let mut text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(&printer_block(name, url));
+    let cfg = Config::parse(&text)?;
+    std::fs::write(path, text).map_err(|e| e.to_string())?;
+    Ok(cfg)
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default = "default_poll")]
@@ -29,10 +80,47 @@ pub struct Config {
     #[serde(default = "default_true")]
     pub progress_notification: bool,
     #[serde(default)]
+    pub alerts: AlertsConfig,
+    #[serde(default)]
     pub printer: Vec<PrinterConfig>,
 }
 
-#[derive(Debug, Deserialize)]
+/// `[alerts]`: thresholds in minutes, `0` disables a rule.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AlertsConfig {
+    pub reminder_minutes: f64,
+    pub pause_warning_minutes: f64,
+    pub stall_minutes: f64,
+    pub heater_minutes: f64,
+    pub snapshots: bool,
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        AlertsConfig {
+            reminder_minutes: 15.0,
+            pause_warning_minutes: 5.0,
+            stall_minutes: 10.0,
+            heater_minutes: 10.0,
+            snapshots: true,
+        }
+    }
+}
+
+impl AlertsConfig {
+    pub fn thresholds(&self) -> crate::monitor::Thresholds {
+        let secs = |m: f64| (m.max(0.0)) * 60.0;
+        crate::monitor::Thresholds {
+            reminder: secs(self.reminder_minutes),
+            pause_warning: secs(self.pause_warning_minutes),
+            stall: secs(self.stall_minutes),
+            heater: secs(self.heater_minutes),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PrinterConfig {
     pub name: Option<String>,
@@ -59,13 +147,8 @@ impl Config {
         Ok(cfg)
     }
 
-    /// Reads the config, creating it with defaults first if it does not exist.
-    pub fn load_or_create(path: &Path) -> Result<Config, String> {
-        if !path.exists() {
-            std::fs::write(path, DEFAULT_CONFIG).map_err(|e| e.to_string())?;
-        }
-        let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        Config::parse(&text)
+    pub fn load(path: &Path) -> Result<Config, String> {
+        Config::parse(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)
     }
 
     /// Never faster than twice a second, to spare the printer's host.
@@ -107,7 +190,8 @@ mod tests {
 
     #[test]
     fn default_config_is_valid() {
-        let c = Config::parse(DEFAULT_CONFIG).unwrap();
+        let c = Config::parse(&default_config()).unwrap();
+        assert_eq!(c.alerts, AlertsConfig::default());
         assert_eq!(c.poll_seconds, 2.0);
         assert!(c.progress_notification);
         assert_eq!(c.printer.len(), 1);
@@ -117,6 +201,8 @@ mod tests {
     #[test]
     fn minimal_config_uses_defaults() {
         let c = Config::parse("[[printer]]\nurl = \"10.0.0.2/\"\n").unwrap();
+        assert_eq!(c.alerts, AlertsConfig::default());
+        assert_eq!(c.alerts.thresholds(), crate::monitor::Thresholds::default());
         assert_eq!(c.poll_interval(), Duration::from_secs(2));
         assert!(c.progress_notification);
         assert_eq!(c.printer[0].url(), "http://10.0.0.2");
@@ -147,14 +233,44 @@ mod tests {
     }
 
     #[test]
-    fn load_creates_default_file() {
+    fn alerts_section() {
+        let c = Config::parse(
+            "[alerts]\nreminder_minutes = 0\nstall_minutes = 2.5\nsnapshots = false\n[[printer]]\nurl = \"a\"\n",
+        )
+        .unwrap();
+        let t = c.alerts.thresholds();
+        assert_eq!((t.reminder, t.stall, t.pause_warning, t.heater), (0.0, 150.0, 300.0, 600.0));
+        assert!(!c.alerts.snapshots);
+        assert!(Config::parse("[alerts]\nreminder = 5\n[[printer]]\nurl = \"a\"\n").is_err(), "typo is reported");
+    }
+
+    #[test]
+    fn new_config_from_discovery() {
+        let text = new_config(&[("Ender \"3\"".into(), "http://192.168.1.156".into()), ("voron".into(), "http://10.0.0.7:7125".into())]);
+        let c = Config::parse(&text).unwrap();
+        assert_eq!(c.printer.len(), 2);
+        assert_eq!(c.printer[0].name().as_deref(), Some("Ender \"3\""));
+        assert_eq!(c.printer[1].url(), "http://10.0.0.7:7125");
+        assert!(text.contains("[alerts]"));
+        assert_eq!(new_config(&[]), default_config());
+    }
+
+    #[test]
+    fn append_keeps_comments() {
         let dir = std::env::temp_dir().join(format!("mp-cfg-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("moonraker_progress.toml");
-        let _ = std::fs::remove_file(&path);
-        let c = Config::load_or_create(&path).unwrap();
-        assert_eq!(c.printer.len(), 1);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_CONFIG);
+        let original = "# my notes\npoll_seconds = 3 # fast\n[[printer]]\nurl = \"a.local\"";
+        std::fs::write(&path, original).unwrap();
+        let c = append_printer(&path, "B", "http://b.local").unwrap();
+        assert_eq!(c.printer.len(), 2);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(original), "{text}");
+        assert!(text.ends_with("[[printer]]\nname = \"B\"\nurl = \"http://b.local\"\n"));
+        // an invalid file is not touched
+        std::fs::write(&path, "broken = [").unwrap();
+        assert!(append_printer(&path, "C", "c").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "broken = [");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,0 +1,13 @@
+{
+    "result": {
+        "eventtime": 6001.2,
+        "status": {
+            "print_stats": {"filename": "a.gcode", "state": "error", "message": "Lost communication with MCU 'mcu'"},
+            "virtual_sdcard": {"progress": 0.52, "file_position": 6000000},
+            "webhooks": {"state": "shutdown", "state_message": "Lost communication with MCU 'mcu'\nOnce the underlying issue is corrected, use the\n\"FIRMWARE_RESTART\" command to reset the firmware, reload the\nconfig, and restart the host software.\nPrinter is shutdown\n"},
+            "idle_timeout": {"state": "Idle", "printing_time": 0.0, "idle_timeout": 600.0},
+            "extruder": {"temperature": 231.0, "target": 0.0},
+            "heater_bed": {"temperature": 78.0, "target": 0.0}
+        }
+    }
+}

@@ -1,4 +1,5 @@
-//! Draws the 32×32 tray icon: a tile filled from the left by progress, with the percentage in large digits.
+//! Draws the 32×32 tray icon: a tile filled from the left by progress, with the percentage in large digits,
+//! and an amber dot in the top-right corner while the printer needs an operator.
 
 use crate::moonraker::State;
 use tray_icon::Icon;
@@ -33,14 +34,40 @@ fn color(state: State) -> [u8; 3] {
         State::Printing => [0, 120, 212],
         State::Paused => [214, 140, 0],
         State::Complete => [16, 140, 60],
-        State::Error | State::Cancelled => [196, 43, 28],
+        State::Error | State::Cancelled | State::Fault => [196, 43, 28],
         State::Standby => [96, 96, 96],
         State::Offline => [60, 60, 60],
     }
 }
 
-pub fn render(state: State, progress: f64) -> Icon {
-    Icon::from_rgba(pixels(state, progress), S as u32, S as u32).expect("icon")
+const BADGE: [u8; 3] = [255, 176, 0];
+
+/// `attention`: draw the "needs an operator" badge.
+pub fn render(state: State, progress: f64, attention: bool) -> Icon {
+    let mut px = pixels(state, progress);
+    if attention {
+        badge(&mut px);
+    }
+    Icon::from_rgba(px, S as u32, S as u32).expect("icon")
+}
+
+/// An amber dot with a dark outline over the top-right corner.
+fn badge(px: &mut [u8]) {
+    let (cx, cy, r) = (S as f64 - 6.5, 6.5, 6.5);
+    for y in 0..14 {
+        for x in S - 14..S {
+            let d = ((x as f64 + 0.5 - cx).powi(2) + (y as f64 + 0.5 - cy).powi(2)).sqrt();
+            let c = if d <= r - 1.5 {
+                BADGE
+            } else if d <= r {
+                [20, 20, 20]
+            } else {
+                continue;
+            };
+            let i = (y * S + x) * 4;
+            px[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+        }
+    }
 }
 
 fn pixels(state: State, progress: f64) -> Vec<u8> {
@@ -52,7 +79,7 @@ fn pixels(state: State, progress: f64) -> Vec<u8> {
         State::Printing => format!("{}", ((progress * 100.0).floor() as u32).min(99)),
         State::Paused => "p".into(),
         State::Complete => "v".into(),
-        State::Error | State::Cancelled => "!".into(),
+        State::Error | State::Cancelled | State::Fault => "!".into(),
         State::Standby => "-".into(),
         State::Offline => "x".into(),
     };
@@ -187,9 +214,18 @@ mod tests {
         assert!(white(&p7) > 0 && white(&p88) > white(&p7));
         // 99 % is the maximum shown, 100 % would not fit
         assert_eq!(pixels(State::Printing, 1.0), pixels(State::Printing, 0.995));
-        for st in [State::Paused, State::Complete, State::Error, State::Standby, State::Offline] {
+        for st in [State::Paused, State::Complete, State::Error, State::Fault, State::Standby, State::Offline] {
             assert!(white(&pixels(st, 0.5)) > 0, "{st:?}");
         }
+    }
+
+    #[test]
+    fn attention_badge() {
+        let mut px = pixels(State::Complete, 1.0);
+        badge(&mut px);
+        assert_eq!(rgba(&px, S - 7, 6), [255, 176, 0, 255], "badge centre");
+        assert_eq!(rgba(&px, 2, 28), [16, 140, 60, 255], "rest untouched");
+        assert_eq!(pixels(State::Fault, 0.0), pixels(State::Error, 0.0));
     }
 
     #[test]
@@ -216,6 +252,7 @@ mod tests {
             (State::Paused, 0.5),
             (State::Complete, 1.0),
             (State::Error, 0.3),
+            (State::Fault, 0.0),
             (State::Standby, 0.0),
             (State::Offline, 0.0),
         ];
@@ -223,7 +260,10 @@ mod tests {
         let (w, h) = (S * z * cases.len() + 8 * (cases.len() - 1), S * z);
         let mut img = vec![[255u8, 255, 255]; w * h];
         for (k, (st, p)) in cases.iter().enumerate() {
-            let px = pixels(*st, *p);
+            let mut px = pixels(*st, *p);
+            if matches!(st, State::Complete | State::Paused) {
+                badge(&mut px);
+            }
             for y in 0..S * z {
                 for x in 0..S * z {
                     let i = ((y / z) * S + x / z) * 4;
