@@ -4,6 +4,7 @@
 //! `ToastNotifier::UpdateWithTagAndGroup` without popping up again.
 
 use crate::view::ProgressView;
+use std::path::{Path, PathBuf};
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::UI::Notifications::{
     NotificationData, NotificationUpdateResult, ToastNotification, ToastNotificationManager, ToastNotifier,
@@ -12,14 +13,17 @@ use windows::core::{HSTRING, Result};
 
 pub const AUMID: &str = "MoonrakerProgress";
 const GROUP: &str = "progress";
+const ALERT_GROUP: &str = "alert";
+
+/// `%LOCALAPPDATA%\MoonrakerProgress`
+pub fn app_dir() -> PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir).join("MoonrakerProgress")
+}
 
 /// Registers the AppUserModelID with a display name and icon. Unpackaged apps can do this
 /// under HKCU without a Start menu shortcut.
 pub fn register_app(icon_ico: &[u8]) {
-    let dir = std::env::var_os("LOCALAPPDATA")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("MoonrakerProgress");
+    let dir = app_dir();
     let icon_path = dir.join("icon.ico");
     let _ = std::fs::create_dir_all(&dir);
     let _ = std::fs::write(&icon_path, icon_ico);
@@ -39,14 +43,75 @@ pub fn xml_escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
-/// XML of a one-off notification. Clicking it opens `url` in the browser.
-pub fn event_xml(title: &str, body: &str, url: &str) -> String {
+/// A one-off notification.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Alert<'a> {
+    pub title: &'a str,
+    pub body: &'a str,
+    /// Opened on click.
+    pub url: &'a str,
+    /// Picture shown above the text (a webcam snapshot).
+    pub image: Option<&'a Path>,
+    /// Stays on screen until the operator acts on it, with "Open" and "Dismiss" buttons.
+    pub sticky: bool,
+}
+
+/// `file:///C:/dir/a%20b.jpg`
+pub fn file_uri(path: &Path) -> String {
+    let p = path.to_string_lossy().replace('\\', "/").replace('%', "%25").replace(' ', "%20").replace('#', "%23");
+    format!("file:///{}", p.trim_start_matches('/'))
+}
+
+/// XML of a one-off notification. Clicking it opens the URL in the browser.
+pub fn event_xml(a: &Alert) -> String {
+    let url = xml_escape(a.url);
+    let image = a
+        .image
+        .map(|p| format!(r#"<image placement="hero" src="{}"/>"#, xml_escape(&file_uri(p))))
+        .unwrap_or_default();
+    let (scenario, actions) = if a.sticky {
+        (
+            r#" scenario="reminder""#,
+            format!(
+                r#"<actions><action content="Open web interface" activationType="protocol" arguments="{url}"/><action content="Dismiss" activationType="system" arguments="dismiss"/></actions>"#
+            ),
+        )
+    } else {
+        ("", String::new())
+    };
+    let launch = if a.url.is_empty() { String::new() } else { format!(r#" activationType="protocol" launch="{url}""#) };
     format!(
-        r#"<toast activationType="protocol" launch="{}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
-        xml_escape(url),
-        xml_escape(title),
-        xml_escape(body)
+        r#"<toast{launch}{scenario}><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text>{image}</binding></visual>{actions}</toast>"#,
+        xml_escape(a.title),
+        xml_escape(a.body)
     )
+}
+
+/// Folder for webcam snapshots shown in notifications.
+pub fn snapshot_dir() -> PathBuf {
+    app_dir().join("snapshots")
+}
+
+/// Saves a snapshot as `<prefix>-<millis>.jpg` and deletes all but the newest `keep` files.
+/// Notifications in the action center keep pointing at their files, so a few are kept.
+pub fn store_snapshot(dir: &Path, prefix: &str, bytes: &[u8], keep: usize) -> Option<PathBuf> {
+    std::fs::create_dir_all(dir).ok()?;
+    let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_millis();
+    let path = dir.join(format!("{prefix}-{millis}.jpg"));
+    std::fs::write(&path, bytes).ok()?;
+    let mut files: Vec<_> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jpg"))
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    files.sort();
+    for (_, old) in files.iter().rev().skip(keep) {
+        if *old != path {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Some(path)
 }
 
 /// XML of the progress notification; the bar's fields are bound to `NotificationData`.
@@ -82,7 +147,26 @@ fn data(p: &ProgressView, seq: u32) -> Result<NotificationData> {
 
 /// Shows a one-off notification.
 pub fn show(title: &str, body: &str, url: &str) {
-    let _ = build(&event_xml(title, body, url)).and_then(|t| notifier()?.Show(&t));
+    show_alert(&Alert { title, body, url, ..Default::default() }, None);
+}
+
+/// Shows a notification. With a `tag`, it replaces the previous one with the same tag
+/// (so repeated reminders of a printer do not pile up in the action center).
+pub fn show_alert(a: &Alert, tag: Option<&str>) {
+    let _ = build(&event_xml(a)).and_then(|t| {
+        if let Some(tag) = tag {
+            t.SetTag(&HSTRING::from(tag))?;
+            t.SetGroup(&HSTRING::from(ALERT_GROUP))?;
+        }
+        notifier()?.Show(&t)
+    });
+}
+
+/// Removes a printer's alert (after the operator acknowledged it).
+pub fn remove_alerts(tag: &str) {
+    let _ = ToastNotificationManager::History().and_then(|h| {
+        h.RemoveGroupedTagWithId(&HSTRING::from(tag), &HSTRING::from(ALERT_GROUP), &HSTRING::from(AUMID))
+    });
 }
 
 /// Live progress notification of one printer, identified by `tag`.
@@ -153,11 +237,43 @@ mod tests {
 
     #[test]
     fn templates_are_valid_xml() {
-        for xml in [event_xml("P&1", "<x>", "http://a/?q=1&b=2"), progress_xml("P", "f\"g", "http://a")] {
+        let img = Path::new(r"C:\Users\A B\snap #1.jpg");
+        let plain = Alert { title: "P&1", body: "<x>", url: "http://a/?q=1&b=2", ..Default::default() };
+        let full = Alert { image: Some(img), sticky: true, ..plain.clone() };
+        for xml in [event_xml(&plain), event_xml(&full), progress_xml("P", "f\"g", "http://a")] {
             let doc = XmlDocument::new().unwrap();
             doc.LoadXml(&HSTRING::from(&xml)).unwrap_or_else(|e| panic!("{e}: {xml}"));
         }
         assert!(progress_xml("a", "b", "c").contains(r#"value="{v}""#));
+        let xml = event_xml(&full);
+        assert!(xml.contains(r#"<image placement="hero" src="file:///C:/Users/A%20B/snap%20%231.jpg"/>"#), "{xml}");
+        assert!(xml.contains(r#"scenario="reminder""#) && xml.contains("<actions>"));
+        assert!(!event_xml(&plain).contains("scenario") && !event_xml(&plain).contains("<image"));
+        let no_link = event_xml(&Alert { title: "t", body: "b", ..Default::default() });
+        assert!(no_link.starts_with("<toast><visual>"), "{no_link}");
+    }
+
+    #[test]
+    fn file_uris() {
+        assert_eq!(file_uri(Path::new(r"C:\a\b.jpg")), "file:///C:/a/b.jpg");
+        assert_eq!(file_uri(Path::new("/tmp/x 1.jpg")), "file:///tmp/x%201.jpg");
+    }
+
+    #[test]
+    fn snapshots_are_rotated() {
+        let dir = std::env::temp_dir().join(format!("mp-snap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut paths = Vec::new();
+        for i in 0..5u8 {
+            paths.push(store_snapshot(&dir, "p0", &[i; 200], 3).unwrap());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+        assert_eq!(left.len(), 3);
+        assert!(left.contains(paths.last().unwrap()));
+        assert!(!left.contains(&paths[0]));
+        assert_eq!(std::fs::read(paths.last().unwrap()).unwrap(), vec![4u8; 200]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A silent toast (no popup) in the real notification center: shows, updates in place,
@@ -175,6 +291,29 @@ mod tests {
         t.remove();
         t.update(&view(0.9));
         assert!(!t.live, "update after removal should report the toast as gone");
+    }
+
+    /// A sticky alert with a picture lands in the real action center (no popup check possible here).
+    #[test]
+    #[ignore]
+    fn alert_with_image_is_accepted() {
+        register_app(&crate::icon::app_icon_ico());
+        let img = Path::new(env!("CARGO_MANIFEST_DIR")).join("demo.png");
+        let alert = Alert {
+            title: "Self-test",
+            body: "Paused at 31%: Filament runout (runout)\nDemo_Part",
+            url: "http://localhost",
+            image: Some(&img),
+            sticky: true,
+        };
+        show_alert(&alert, Some("selftest-alert"));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        let history = ToastNotificationManager::History().unwrap().GetHistoryWithId(&HSTRING::from(AUMID)).unwrap();
+        let found = (0..history.Size().unwrap())
+            .filter_map(|i| history.GetAt(i).ok())
+            .any(|t| t.Tag().map(|x| x == "selftest-alert").unwrap_or(false));
+        remove_alerts("selftest-alert");
+        assert!(found, "the alert is not in the action center");
     }
 
     /// Visible demo: a progress notification that fills up over ~10 s, then "complete".

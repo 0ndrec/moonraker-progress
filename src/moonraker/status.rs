@@ -2,9 +2,13 @@
 
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum State {
+    /// Moonraker is unreachable, or Klipper is still starting.
     Offline,
+    /// Moonraker answers but Klipper is shut down, in error or disconnected.
+    Fault,
+    #[default]
     Standby,
     Printing,
     Paused,
@@ -29,6 +33,7 @@ impl State {
     pub fn label(self) -> &'static str {
         match self {
             State::Offline => "offline",
+            State::Fault => "Klipper error",
             State::Standby => "idle",
             State::Printing => "printing",
             State::Paused => "paused",
@@ -42,9 +47,56 @@ impl State {
     pub fn is_active(self) -> bool {
         matches!(self, State::Printing | State::Paused)
     }
+
+    /// The job has ended and its parts (or remains) are still on the bed.
+    pub fn is_ended(self) -> bool {
+        matches!(self, State::Complete | State::Error | State::Cancelled)
+    }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Heater {
+    /// `extruder`, `heater_bed`, …
+    pub name: String,
+    pub temperature: f64,
+    pub target: f64,
+}
+
+impl Heater {
+    pub fn is_on(&self) -> bool {
+        self.target > 0.0
+    }
+
+    /// More than 5 °C below a set target: still heating up.
+    pub fn is_heating(&self) -> bool {
+        self.is_on() && self.temperature < self.target - 5.0
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FilamentSensor {
+    /// The sensor's name from the config, e.g. `runout` for `[filament_switch_sensor runout]`.
+    pub name: String,
+    pub enabled: bool,
+    pub detected: bool,
+}
+
+impl FilamentSensor {
+    pub fn is_runout(&self) -> bool {
+        self.enabled && !self.detected
+    }
+}
+
+/// Klipper's `idle_timeout` object.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct IdleTimeout {
+    /// `Idle`, `Printing` or `Ready`.
+    pub state: String,
+    /// The runtime timeout, s (includes changes by `SET_IDLE_TIMEOUT`).
+    pub timeout: f64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub state: State,
     pub filename: String,
@@ -60,32 +112,37 @@ pub struct Status {
     pub filament_used: f64,
     pub filament_total: Option<f64>,
     pub model: Option<String>,
-    /// Klipper message, or the connection error when offline.
+    /// Klipper's print message, Klipper's state message when `Fault`, or the connection error when `Offline`.
     pub message: String,
+    /// Byte position in the G-code file (stall detection).
+    pub file_position: f64,
+    pub heaters: Vec<Heater>,
+    pub idle_timeout: Option<IdleTimeout>,
+    pub sensors: Vec<FilamentSensor>,
+    /// The last `!!` error line from the G-code console, read when the state changes.
+    pub console_error: Option<String>,
+    /// Absolute URL of a webcam snapshot, if the printer has a webcam.
+    pub snapshot_url: Option<String>,
 }
 
 impl Status {
     pub fn offline(msg: impl Into<String>) -> Self {
-        Status {
-            state: State::Offline,
-            filename: String::new(),
-            progress: 0.0,
-            elapsed: 0.0,
-            remaining: None,
-            layer: None,
-            total_layers: None,
-            filament_used: 0.0,
-            filament_total: None,
-            model: None,
-            message: msg.into(),
-        }
+        Status { state: State::Offline, message: msg.into(), ..Default::default() }
     }
 
-    /// Builds the status from the `result` of
-    /// `/printer/objects/query?print_stats&virtual_sdcard` and the current file's metadata.
+    pub fn fault(msg: impl Into<String>) -> Self {
+        Status { state: State::Fault, message: msg.into(), ..Default::default() }
+    }
+
+    /// Builds the status from the `result` of `/printer/objects/query` and the file's metadata.
     pub fn from_query(result: &Value, meta: &Meta) -> Self {
-        let ps = &result["status"]["print_stats"];
-        let sd = &result["status"]["virtual_sdcard"];
+        let status = &result["status"];
+        if let Some(st) = klippy_status(&status["webhooks"]) {
+            return st;
+        }
+
+        let ps = &status["print_stats"];
+        let sd = &status["virtual_sdcard"];
         if ps.is_null() {
             return Status::offline("Klipper not ready");
         }
@@ -94,8 +151,9 @@ impl Status {
         let filename = ps["filename"].as_str().unwrap_or("").to_string();
         let same_file = meta.filename == filename;
 
+        let position = sd["file_position"].as_f64().unwrap_or(0.0);
         let mut progress = file_progress(
-            sd["file_position"].as_f64().unwrap_or(0.0),
+            position,
             if same_file { meta.start_byte } else { None },
             if same_file { meta.end_byte } else { None },
         )
@@ -123,8 +181,145 @@ impl Status {
             filament_total: if same_file { meta.filament_total } else { None },
             model: if same_file { meta.model.clone() } else { None },
             message: ps["message"].as_str().unwrap_or("").to_string(),
+            file_position: position,
+            heaters: heaters(status),
+            idle_timeout: idle_timeout(&status["idle_timeout"]),
+            sensors: filament_sensors(status),
+            console_error: None,
+            snapshot_url: None,
         }
     }
+
+    pub fn heater(&self, name: &str) -> Option<&Heater> {
+        self.heaters.iter().find(|h| h.name == name)
+    }
+
+    /// The most specific known cause of a pause, error or fault.
+    pub fn reason(&self) -> Option<String> {
+        if let Some(s) = self.sensors.iter().find(|s| s.is_runout()) {
+            return Some(format!("Filament runout ({})", s.name));
+        }
+        let message = self.message.trim();
+        if !message.is_empty() {
+            return Some(first_line(message).to_string());
+        }
+        self.console_error.clone()
+    }
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or(s).trim()
+}
+
+/// `webhooks` → a `Fault`/`Offline` status if Klipper is not ready, else `None`.
+fn klippy_status(webhooks: &Value) -> Option<Status> {
+    let state = webhooks["state"].as_str()?;
+    let msg = first_line(webhooks["state_message"].as_str().unwrap_or("")).to_string();
+    klippy_state_status(state, msg)
+}
+
+/// Maps a Klipper/Klippy state (`webhooks.state` or `/server/info` `klippy_state`).
+pub fn klippy_state_status(state: &str, message: String) -> Option<Status> {
+    match state {
+        "ready" => None,
+        "startup" => Some(Status::offline(if message.is_empty() { "Klipper starting".into() } else { message })),
+        "shutdown" | "error" | "disconnected" => {
+            let msg = if message.is_empty() { format!("Klipper {state}") } else { message };
+            Some(Status::fault(msg))
+        }
+        other => Some(Status::fault(format!("Klipper {other}"))),
+    }
+}
+
+fn heaters(status: &Value) -> Vec<Heater> {
+    ["extruder", "heater_bed"]
+        .iter()
+        .filter_map(|name| {
+            let h = &status[*name];
+            Some(Heater {
+                name: name.to_string(),
+                temperature: h["temperature"].as_f64()?,
+                target: h["target"].as_f64().unwrap_or(0.0),
+            })
+        })
+        .collect()
+}
+
+fn idle_timeout(v: &Value) -> Option<IdleTimeout> {
+    Some(IdleTimeout { state: v["state"].as_str()?.to_string(), timeout: v["idle_timeout"].as_f64().unwrap_or(600.0) })
+}
+
+pub const SENSOR_PREFIXES: [&str; 2] = ["filament_switch_sensor ", "filament_motion_sensor "];
+
+fn filament_sensors(status: &Value) -> Vec<FilamentSensor> {
+    let Some(map) = status.as_object() else { return Vec::new() };
+    let mut sensors: Vec<_> = map
+        .iter()
+        .filter_map(|(key, v)| {
+            let name = SENSOR_PREFIXES.iter().find_map(|p| key.strip_prefix(p))?;
+            Some(FilamentSensor {
+                name: name.to_string(),
+                enabled: v["enabled"].as_bool().unwrap_or(false),
+                detected: v["filament_detected"].as_bool().unwrap_or(true),
+            })
+        })
+        .collect();
+    sensors.sort_by(|a, b| a.name.cmp(&b.name));
+    sensors
+}
+
+/// Filament sensor objects from `/printer/objects/list`.
+pub fn sensor_objects(list: &Value) -> Vec<String> {
+    list["objects"]
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .filter_map(|o| o.as_str())
+                .filter(|o| SENSOR_PREFIXES.iter().any(|p| o.starts_with(p)))
+                .map(String::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The objects query path. Object names may contain spaces, which are percent-encoded.
+pub fn objects_query(sensors: &[String]) -> String {
+    let mut q = String::from(
+        "/printer/objects/query?print_stats&virtual_sdcard&webhooks&idle_timeout\
+         &extruder=temperature,target&heater_bed=temperature,target",
+    );
+    for s in sensors {
+        q.push('&');
+        q.push_str(&s.replace('%', "%25").replace(' ', "%20").replace('&', "%26"));
+        q.push_str("=enabled,filament_detected");
+    }
+    q
+}
+
+/// The last error (`!! …`) response in `/server/gcode_store`.
+pub fn last_console_error(store: &Value) -> Option<String> {
+    store["gcode_store"].as_array()?.iter().rev().find_map(|e| {
+        let msg = e["message"].as_str()?;
+        (e["type"].as_str() == Some("response") && msg.starts_with("!!"))
+            .then(|| first_line(msg.trim_start_matches('!')).to_string())
+            .filter(|m| !m.is_empty())
+    })
+}
+
+/// Snapshot URL of the first enabled webcam from `/server/webcams/list`, made absolute.
+pub fn webcam_snapshot(base: &str, list: &Value) -> Option<String> {
+    let url = list["webcams"].as_array()?.iter().find_map(|w| {
+        let enabled = w["enabled"].as_bool().unwrap_or(true);
+        let url = w["snapshot_url"].as_str().unwrap_or("").trim();
+        (enabled && !url.is_empty()).then(|| url.to_string())
+    })?;
+    Some(if url.contains("://") {
+        url
+    } else if url.starts_with('/') {
+        format!("{base}{url}")
+    } else {
+        format!("{base}/{url}")
+    })
 }
 
 /// G-code file metadata from `/server/files/metadata`.
@@ -201,7 +396,9 @@ mod tests {
         assert_eq!(State::from_klipper("standby"), State::Standby);
         assert_eq!(State::from_klipper("something new"), State::Standby);
         assert!(State::Printing.is_active() && State::Paused.is_active());
-        assert!(!State::Complete.is_active() && !State::Offline.is_active());
+        assert!(!State::Complete.is_active() && !State::Offline.is_active() && !State::Fault.is_active());
+        assert!(State::Complete.is_ended() && State::Error.is_ended() && State::Cancelled.is_ended());
+        assert!(!State::Standby.is_ended() && !State::Fault.is_ended());
     }
 
     #[test]
@@ -230,12 +427,15 @@ mod tests {
         assert_eq!(st.filename, "DD_Radiator_Fixture_PETG_4h46m.gcode");
         // (1721400 - 14436) / (12174923 - 14436) ≈ 14.04 %, slightly below virtual_sdcard's 14.11 %
         assert!((st.progress - 0.14037).abs() < 1e-4, "{}", st.progress);
+        assert_eq!(st.file_position, 1721400.0);
         assert_eq!(st.total_layers, Some(270));
         assert_eq!(st.layer, None);
         assert_eq!(st.filament_total, Some(10981.74));
         let rem = st.remaining.unwrap();
         // between the slicer (17153 - 2622 s) and file-based (~16055 s) estimates
         assert!((14_500.0..16_100.0).contains(&rem), "{rem}");
+        // the old fixture has no webhooks/heaters: treated as ready, no heater data
+        assert!(st.heaters.is_empty() && st.sensors.is_empty() && st.idle_timeout.is_none());
     }
 
     #[test]
@@ -277,6 +477,109 @@ mod tests {
     }
 
     #[test]
+    fn paused_with_heaters_sensor_and_idle_timeout() {
+        let st = Status::from_query(&fixture("query_paused_runout.json"), &Meta::default());
+        assert_eq!(st.state, State::Paused);
+        assert_eq!(
+            st.heater("extruder"),
+            Some(&Heater { name: "extruder".into(), temperature: 239.8, target: 240.0 })
+        );
+        assert_eq!(st.heater("heater_bed").unwrap().target, 80.0);
+        assert_eq!(st.idle_timeout, Some(IdleTimeout { state: "Ready".into(), timeout: 43200.0 }));
+        assert_eq!(
+            st.sensors,
+            vec![
+                FilamentSensor { name: "encoder".into(), enabled: false, detected: true },
+                FilamentSensor { name: "runout".into(), enabled: true, detected: false },
+            ]
+        );
+        assert_eq!(st.reason().as_deref(), Some("Filament runout (runout)"));
+    }
+
+    #[test]
+    fn klipper_shutdown_is_a_fault() {
+        let st = Status::from_query(&fixture("query_shutdown.json"), &Meta::default());
+        assert_eq!(st.state, State::Fault);
+        assert_eq!(st.message, "Lost communication with MCU 'mcu'");
+        assert_eq!(st.reason().as_deref(), Some("Lost communication with MCU 'mcu'"));
+    }
+
+    #[test]
+    fn klippy_states() {
+        assert_eq!(klippy_state_status("ready", String::new()), None);
+        assert_eq!(klippy_state_status("startup", String::new()).unwrap().state, State::Offline);
+        let d = klippy_state_status("disconnected", String::new()).unwrap();
+        assert_eq!((d.state, d.message.as_str()), (State::Fault, "Klipper disconnected"));
+        assert_eq!(klippy_state_status("error", "Config error".into()).unwrap().message, "Config error");
+    }
+
+    #[test]
+    fn reasons_in_order_of_specificity() {
+        let mut st = Status { state: State::Error, ..Default::default() };
+        assert_eq!(st.reason(), None);
+        st.console_error = Some("Move out of range: 0.000 300.000".into());
+        assert_eq!(st.reason().as_deref(), Some("Move out of range: 0.000 300.000"));
+        st.message = "Heater extruder not heating at expected rate\nSee the 'verify_heater' section".into();
+        assert_eq!(st.reason().as_deref(), Some("Heater extruder not heating at expected rate"));
+        st.sensors = vec![FilamentSensor { name: "runout".into(), enabled: true, detected: false }];
+        assert_eq!(st.reason().as_deref(), Some("Filament runout (runout)"));
+        st.sensors[0].enabled = false; // a disabled sensor is not a reason
+        assert_eq!(st.reason().as_deref(), Some("Heater extruder not heating at expected rate"));
+    }
+
+    #[test]
+    fn heater_states() {
+        let h = |temperature, target| Heater { name: "extruder".into(), temperature, target };
+        assert!(!h(25.0, 0.0).is_on());
+        assert!(h(150.0, 240.0).is_heating());
+        assert!(!h(237.0, 240.0).is_heating());
+        assert!(!h(25.0, 0.0).is_heating());
+    }
+
+    #[test]
+    fn sensor_objects_and_query() {
+        let list = json!({"objects": ["webhooks", "filament_switch_sensor runout", "extruder",
+                                      "filament_motion_sensor my encoder", "filament_switch_sensorx"]});
+        let sensors = sensor_objects(&list);
+        assert_eq!(sensors, vec!["filament_switch_sensor runout", "filament_motion_sensor my encoder"]);
+        let q = objects_query(&sensors);
+        assert!(q.starts_with("/printer/objects/query?print_stats&virtual_sdcard&webhooks&idle_timeout"));
+        assert!(q.ends_with(
+            "&filament_switch_sensor%20runout=enabled,filament_detected\
+             &filament_motion_sensor%20my%20encoder=enabled,filament_detected"
+        ));
+        assert!(!q.contains(' '));
+    }
+
+    #[test]
+    fn console_errors() {
+        let store = json!({"gcode_store": [
+            {"message": "!! Must home axis first: 0.000 0.000 0.300", "time": 1.0, "type": "response"},
+            {"message": "PAUSE", "time": 2.0, "type": "command"},
+            {"message": "// Print paused", "time": 3.0, "type": "response"},
+        ]});
+        assert_eq!(last_console_error(&store).as_deref(), Some("Must home axis first: 0.000 0.000 0.300"));
+        assert_eq!(last_console_error(&json!({"gcode_store": [{"message": "!! ", "type": "response"}]})), None);
+        assert_eq!(last_console_error(&json!({"gcode_store": []})), None);
+        assert_eq!(last_console_error(&Value::Null), None);
+    }
+
+    #[test]
+    fn webcam_snapshots() {
+        let base = "http://192.168.1.5";
+        let list = |url: &str, enabled: bool| json!({"webcams": [{"name": "cam", "enabled": enabled, "snapshot_url": url}]});
+        assert_eq!(
+            webcam_snapshot(base, &list("/webcam/?action=snapshot", true)).as_deref(),
+            Some("http://192.168.1.5/webcam/?action=snapshot")
+        );
+        assert_eq!(webcam_snapshot(base, &list("webcam/snap.jpg", true)).as_deref(), Some("http://192.168.1.5/webcam/snap.jpg"));
+        assert_eq!(webcam_snapshot(base, &list("http://cam.local/s.jpg", true)).as_deref(), Some("http://cam.local/s.jpg"));
+        assert_eq!(webcam_snapshot(base, &list("/webcam/?action=snapshot", false)), None);
+        assert_eq!(webcam_snapshot(base, &list("", true)), None);
+        assert_eq!(webcam_snapshot(base, &json!({"webcams": []})), None);
+    }
+
+    #[test]
     fn file_progress_edges() {
         assert_eq!(file_progress(0.0, Some(10.0), Some(110.0)), None);
         assert_eq!(file_progress(60.0, Some(10.0), Some(110.0)), Some(0.5));
@@ -288,15 +591,10 @@ mod tests {
 
     #[test]
     fn remaining_estimates() {
-        // nothing known yet
         assert_eq!(estimate_remaining(0.0, 0.0, None), None);
-        // start of print: slicer only
         assert_eq!(estimate_remaining(0.0, 0.0, Some(3600.0)), Some(3600.0));
-        // file only: 25 % in 600 s → 1800 s left
         assert_eq!(estimate_remaining(0.25, 600.0, None), Some(1800.0));
-        // blend at 50 %: slicer says 3000 s left, file says 1000 s → 2000 s
         assert_eq!(estimate_remaining(0.5, 1000.0, Some(4000.0)), Some(2000.0));
-        // slower than slicer: slicer part clamps at 0, file part keeps it positive
         let r = estimate_remaining(0.9, 5000.0, Some(4000.0)).unwrap();
         assert!(r > 0.0 && r < 600.0, "{r}");
     }

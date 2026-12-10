@@ -1,0 +1,23 @@
+{
+    "result": {
+        "eventtime": 5120.4,
+        "status": {
+            "print_stats": {
+                "filename": "DD_Radiator_Fixture_PETG_4h46m.gcode",
+                "total_duration": 5400.0,
+                "print_duration": 5100.0,
+                "filament_used": 3010.5,
+                "state": "paused",
+                "message": "",
+                "info": {"total_layer": null, "current_layer": null}
+            },
+            "virtual_sdcard": {"progress": 0.31, "is_active": false, "file_position": 3780000, "file_size": 12200761},
+            "webhooks": {"state": "ready", "state_message": "Printer is ready"},
+            "idle_timeout": {"state": "Ready", "printing_time": 0.0, "idle_timeout": 43200.0},
+            "extruder": {"temperature": 239.8, "target": 240.0},
+            "heater_bed": {"temperature": 80.1, "target": 80.0},
+            "filament_switch_sensor runout": {"filament_detected": false, "enabled": true},
+            "filament_motion_sensor encoder": {"filament_detected": true, "enabled": false}
+        }
+    }
+}
